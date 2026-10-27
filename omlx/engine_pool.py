@@ -50,6 +50,9 @@ from .engine.splash import (
     splash_memory_estimate,
     splash_repo_id,
 )
+from .engine.splash import (
+    scan_ssd_cache as scan_splash_ssd_cache,
+)
 from .engine.sts import STSEngine
 from .engine.stt import STTEngine
 from .engine.tts import TTSEngine
@@ -69,15 +72,16 @@ from .exceptions import (
 from .model_discovery import (
     VLM_NATIVE_TEXT_MODEL_TYPES,
     detect_model_type,
-    discover_models,
     format_size,
     is_realtime_stt_model,
 )
 from .model_settings import (
+    ModelSettings,
     ane_prefill_backend,
     ane_prefill_fraction,
     validate_ane_prefill,
 )
+from .patches.minimax_m3_dspark import bundled_dspark_path, load_minimax_dspark_drafter
 from .patches.qwen35_yarn import yarn_factor
 from .scheduler import SchedulerConfig
 from .settings import get_settings as get_global_settings
@@ -165,6 +169,10 @@ def build_claude_tier_aliases(claude_code_settings) -> dict[str, str]:
 _FP16_BYTES = 2
 _MAX_AFFINE_BYTES_PER_WEIGHT = 1.0625  # q8 plus fp16 scale/bias per group
 _CPU_SHARE_MATERIALIZATION_HEADROOM = 1.5
+# Prompt room the expert-offload residency hint keeps below the prompt line.
+# Measured on 30B-class MoE: about a 16K-token prompt.
+_MOE_OFFLOAD_PROMPT_RESERVE = 4 * 1024**3
+_MOE_OFFLOAD_PERCENTS = range(5, 96)
 # Cluster ranks load the text model through mlx-lm, so a VLM-classified
 # checkpoint is served text-only while its deployment is active.
 _CLUSTER_ENGINE_TYPES = frozenset({"batched", "vlm"})
@@ -612,8 +620,13 @@ class EnginePool:
         *,
         base_size: int | None = None,
         include_ane_reservation: bool = True,
+        log_decision: bool = True,
     ) -> int:
-        """Include Engram runtime storage and optional K2 ANE reservations."""
+        """Include Engram runtime storage and optional K2 ANE reservations.
+
+        ``log_decision=False`` sizes hypothetical settings without logging or
+        recording forced offload decisions.
+        """
 
         base = self._entry_resident_size(entry) if base_size is None else base_size
         if self._distributed_deployment_for_entry(entry) is not None:
@@ -627,10 +640,10 @@ class EnginePool:
                 return min(wanted, limit) if limit > 0 else wanted
         streaming_estimate = self._expert_streaming_estimate(entry, runtime_settings)
         qwen4_offload, _, qwen4_estimate = self._qwen4_ple_offload_status(
-            entry, runtime_settings
+            entry, runtime_settings, log_decision=log_decision
         )
         v41_offload, _, v41_estimate = self._deepseek_v41_engram_offload_status(
-            entry, runtime_settings
+            entry, runtime_settings, log_decision=log_decision
         )
         if streaming_estimate is not None:
             # Expert streaming governs residency: the bounded per-layer banks,
@@ -657,12 +670,13 @@ class EnginePool:
             # retain the quantized estimate. One additional model-sized charge
             # is conservative and lets normal admission produce useful errors.
             extra = entry.estimated_size
-            logger.warning(
-                "Could not determine Qwen CPU-share geometry for %s; "
-                "reserving one additional model-sized memory allowance",
-                entry.model_id,
-            )
-        if extra > 0:
+            if log_decision:
+                logger.warning(
+                    "Could not determine Qwen CPU-share geometry for %s; "
+                    "reserving one additional model-sized memory allowance",
+                    entry.model_id,
+                )
+        if extra > 0 and log_decision:
             logger.info(
                 "Qwen CPU sharing adds %s to the projected memory for %s",
                 format_size(extra),
@@ -720,6 +734,14 @@ class EnginePool:
             entry.config_model_type, entry.engine_type
         ):
             extra += self._dflash_drafter_estimated_bytes(drafter_id, runtime_settings)
+        elif getattr(runtime_settings, "mtp_enabled", False) and (
+            entry.config_model_type in ("minimax_m3", "minimax_m3_vl")
+        ):
+            # Lightning MTP loads MiniMax's bundled DSpark draft, which takes
+            # neither the DFlash quantization nor the window setting.
+            dspark_path = bundled_dspark_path(entry.model_path)
+            if dspark_path is not None:
+                extra += self._dflash_drafter_estimated_bytes(str(dspark_path), None)
         return base + extra
 
     @staticmethod
@@ -785,6 +807,104 @@ class EnginePool:
         footprint = int(estimate.resident_bytes / 1.05)
         return footprint > line >= estimate.mmap_bytes
 
+    def moe_offload_fit(
+        self, entry: EngineEntry, settings: object | None, ceiling: int
+    ) -> dict:
+        """Largest expert residency percent that leaves prompt room.
+
+        The budget is the scheduler's prompt line, (ceiling - hot cache) x
+        tier headroom, less other loaded models and
+        ``_MOE_OFFLOAD_PROMPT_RESERVE``. ``status`` is ``unknown`` (no line),
+        ``resident`` (no offload needed), ``fit`` or ``no_fit``.
+        """
+        result = {
+            "status": "unknown",
+            "max_percent": None,
+            "bytes": 0,
+            "reserve_bytes": _MOE_OFFLOAD_PROMPT_RESERVE,
+        }
+        enforcer = getattr(self, "_process_memory_enforcer", None)
+        headroom = getattr(enforcer, "_prefill_headroom_safety", None)
+        if not isinstance(headroom, (int, float)) or not 0 < headroom <= 1:
+            return result
+        if ceiling <= 0 or self._distributed_deployment_for_entry(entry) is not None:
+            return result
+        if self.external_engine_id(entry.model_id, settings):
+            return result
+        # Prompts are admitted under min(headroom, hard watermark).
+        ratio = min(headroom, getattr(enforcer, "_hard_threshold", headroom))
+        hot_cache = int(getattr(self._scheduler_config, "hot_cache_max_size", 0) or 0)
+        others = self._current_model_memory
+        if entry.engine is not None:
+            others -= self._entry_resident_size(entry)
+        budget = (
+            int((ceiling - hot_cache) * ratio) - others - _MOE_OFFLOAD_PROMPT_RESERVE
+        )
+        # A loaded entry's runtime size already includes its offload, so start
+        # from the checkpoint like a fresh load does.
+        base = entry.estimated_size
+        if entry.text_only_size and entry.engine_type == "batched":
+            base = entry.text_only_size
+
+        def probe(percent: int | None, table_on_ssd: bool = False) -> object:
+            p = copy.copy(settings) if settings is not None else ModelSettings()
+            p.moe_expert_offload_enabled = percent is not None
+            if percent is not None:
+                p.moe_expert_offload_resident_fraction = percent / 100
+            if table_on_ssd:
+                p.qwen4_ple_ssd_offload = True
+                p.deepseek_v41_engram_ssd_offload = True
+            return p
+
+        def table_forced(p: object) -> bool:
+            """Whether the load would move a PLE or Engram table to mmap itself."""
+            _, ple, _ = self._qwen4_ple_offload_status(entry, p, log_decision=False)
+            _, engram, _ = self._deepseek_v41_engram_offload_status(
+                entry, p, log_decision=False
+            )
+            return (ple and not getattr(p, "qwen4_ple_ssd_offload", False)) or (
+                engram and not getattr(p, "deepseek_v41_engram_ssd_offload", False)
+            )
+
+        def fit_size(p: object, allow_forced: bool = False) -> int | None:
+            size = self._entry_runtime_resident_size(
+                entry, p, base_size=base, log_decision=False
+            )
+            if size > budget or (not allow_forced and table_forced(p)):
+                return None
+            return size
+
+        def largest(fits) -> tuple[int, int] | None:
+            best = None
+            lo, hi = 0, len(_MOE_OFFLOAD_PERCENTS)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                fitted = fits(_MOE_OFFLOAD_PERCENTS[mid])
+                if fitted is None:
+                    hi = mid
+                else:
+                    best, lo = (_MOE_OFFLOAD_PERCENTS[mid], fitted), mid + 1
+            return best
+
+        if fit_size(probe(None)) is not None:
+            result["status"] = "resident"
+            return result
+        # Sizes grow with the percent until a table is forced to mmap, then
+        # drop and grow again. Prefer the table where the settings put it;
+        # else take the largest percent the forced mmap fits.
+        best = largest(lambda pc: fit_size(probe(pc)))
+        model_type = (entry.config_model_type or "").replace("-", "_").lower()
+        if best is None and model_type in ("qwen4_exp", "deepseek_v41"):
+            mmap = largest(lambda pc: fit_size(probe(pc, True), allow_forced=True))
+            if mmap is not None and table_forced(probe(mmap[0])):
+                best = mmap
+        if best is None:
+            result["status"] = "no_fit"
+        else:
+            result["status"] = "fit"
+            result["max_percent"], result["bytes"] = best
+        return result
+
     def _log_offload_decision_once(
         self,
         model_id: str,
@@ -818,6 +938,7 @@ class EnginePool:
         settings: object | None,
         *,
         ceiling: int | None = None,
+        log_decision: bool = True,
     ) -> tuple[bool, bool, object | None]:
         """Resolve requested/forced Qwen4 PLE mmap mode for this process."""
 
@@ -874,19 +995,20 @@ class EnginePool:
         # Under expert streaming the PLE is always mmapped and the whole-checkpoint
         # estimate below does not describe what will be resident, so the ceiling
         # warning would be misleading there.
-        self._log_offload_decision_once(
-            entry.model_id,
-            "qwen4_ple_ssd_offload",
-            forced and not streaming,
-            "Qwen4-Exp PLE forced to SSD for %s: resident %.1fGB leaves no "
-            "room to serve prompts under the %.1fGB memory ceiling (mmap "
-            "needs %.1fGB). Decode will be roughly 2.5x slower than a "
-            "resident load.",
-            entry.model_id,
-            estimate.resident_bytes / 1e9,
-            ceiling / 1e9,
-            estimate.mmap_bytes / 1e9,
-        )
+        if log_decision:
+            self._log_offload_decision_once(
+                entry.model_id,
+                "qwen4_ple_ssd_offload",
+                forced and not streaming,
+                "Qwen4-Exp PLE forced to SSD for %s: resident %.1fGB leaves no "
+                "room to serve prompts under the %.1fGB memory ceiling (mmap "
+                "needs %.1fGB). Decode will be roughly 2.5x slower than a "
+                "resident load.",
+                entry.model_id,
+                estimate.resident_bytes / 1e9,
+                ceiling / 1e9,
+                estimate.mmap_bytes / 1e9,
+            )
         requested = bool(
             settings is not None and getattr(settings, "qwen4_ple_ssd_offload", False)
         )
@@ -925,6 +1047,7 @@ class EnginePool:
         settings: object | None,
         *,
         ceiling: int | None = None,
+        log_decision: bool = True,
     ) -> tuple[bool, bool, object | None]:
         """Resolve requested/forced DeepSeek V4.1 Engram mmap mode for this process."""
 
@@ -971,18 +1094,19 @@ class EnginePool:
         forced = estimate.force_ssd_offload(
             ceiling
         ) or self._resident_leaves_no_prompt_room(estimate, ceiling)
-        self._log_offload_decision_once(
-            entry.model_id,
-            "deepseek_v41_engram_ssd_offload",
-            forced,
-            "DeepSeek V4.1 Engram forced to SSD for %s: resident %.1fGB leaves "
-            "no room to serve prompts under the %.1fGB memory ceiling (mmap "
-            "needs %.1fGB).",
-            entry.model_id,
-            estimate.resident_bytes / 1e9,
-            ceiling / 1e9,
-            estimate.mmap_bytes / 1e9,
-        )
+        if log_decision:
+            self._log_offload_decision_once(
+                entry.model_id,
+                "deepseek_v41_engram_ssd_offload",
+                forced,
+                "DeepSeek V4.1 Engram forced to SSD for %s: resident %.1fGB "
+                "leaves no room to serve prompts under the %.1fGB memory "
+                "ceiling (mmap needs %.1fGB).",
+                entry.model_id,
+                estimate.resident_bytes / 1e9,
+                ceiling / 1e9,
+                estimate.mmap_bytes / 1e9,
+            )
         requested = bool(
             settings is not None
             and getattr(settings, "deepseek_v41_engram_ssd_offload", False)
@@ -1315,6 +1439,10 @@ class EnginePool:
         if mtp_active:
             add("mtp_adaptive_max_depth", data.get("mtp_adaptive_max_depth"))
             add("mtp_fixed_depth", data.get("mtp_fixed_depth"))
+        add(
+            "activation_fp16_enabled",
+            bool(data.get("activation_fp16_enabled", False)),
+        )
         if entry is not None:
             qwen4_offload, _, _ = self._qwen4_ple_offload_status(entry, settings)
             add("qwen4_ple_ssd_offload", qwen4_offload)
@@ -1598,10 +1726,7 @@ class EnginePool:
         self._model_dirs = dirs
 
         gguf_root = _gguf_model_root()
-        if len(dirs) == 1:
-            discovered = discover_models(dirs[0], gguf_root)
-        else:
-            discovered = discover_models_from_dirs(dirs, gguf_root)
+        discovered = discover_models_from_dirs(dirs, gguf_root)
 
         pinned_set = set(pinned_models or [])
 
@@ -2339,13 +2464,13 @@ class EnginePool:
             return next(iter(EXTERNAL_ENGINES))
         return None
 
-    def _external_engine_for(
+    def _selected_splash_target(
         self,
         entry: EngineEntry,
         model_settings: object | None,
         effective_type: str,
-    ) -> SplashEngine | None:
-        """The external engine the model's settings select, else None.
+    ) -> SplashTarget | None:
+        """The Splash target the model's settings select, else None.
 
         A model that cannot run on its selected engine fails to load with the
         reason instead of falling back to MLX, since the user asked for it.
@@ -2366,6 +2491,18 @@ class EnginePool:
             raise ModelLoadingError(
                 entry.model_id, f"Splash cannot serve '{entry.model_id}': {reason}"
             )
+        return target
+
+    def _external_engine_for(
+        self,
+        entry: EngineEntry,
+        model_settings: object | None,
+        effective_type: str,
+    ) -> SplashEngine | None:
+        """The external engine the model's settings select, else None."""
+        target = self._selected_splash_target(entry, model_settings, effective_type)
+        if target is None:
+            return None
         logger.info(
             "Serving %s through %s %s (%s)",
             entry.model_id,
@@ -2922,6 +3059,9 @@ class EnginePool:
             runtime_load_settings = (
                 load_settings if ngram_admission_override else runtime_settings
             )
+            # Without a Splash target the size below falls back to the files'
+            # in-process footprint, so report why Splash cannot serve first.
+            self._selected_splash_target(entry, load_settings, entry.engine_type)
             admission_size = self._entry_runtime_resident_size(
                 entry,
                 load_settings,
@@ -3163,6 +3303,36 @@ class EnginePool:
         self._lease_release_tasks.add(task)
         task.add_done_callback(self._finish_lease_release_task)
         await asyncio.shield(task)
+
+    async def clear_splash_ssd_cache(self, cache_root: Path) -> int:
+        """Stop idle Splash writers before deleting their persistent cache."""
+        async with self._lock:
+            entries = [
+                entry
+                for entry in self._entries.values()
+                if isinstance(entry.engine, SplashEngine) and entry.engine.ssd_cache_dir
+            ]
+            for entry in entries:
+                if (
+                    entry.is_loading
+                    or entry.pending_unload_reason
+                    or not self._entry_is_quiescent(entry)
+                ):
+                    raise ModelBusyError(entry.model_id, "delete Splash SSD cache")
+            roots = {cache_root}
+            reason = "delete Splash SSD cache"
+            for entry in entries:
+                roots.add(entry.engine.ssd_cache_dir.parent)
+                # The ready-engine fast path bypasses the pool lock.
+                entry.pending_unload_reason = reason
+            try:
+                for entry in entries:
+                    await self._unload_engine(entry.model_id)
+                return sum(scan_splash_ssd_cache(root, clear=True)[0] for root in roots)
+            finally:
+                for entry in entries:
+                    if entry.pending_unload_reason == reason:
+                        entry.pending_unload_reason = None
 
     async def unload_if_idle_unpinned(self, model_id: str) -> bool:
         """Unload a loaded engine only when it is idle and not pinned."""
@@ -4079,6 +4249,42 @@ class EnginePool:
         self._failed_load_reclaim_tasks.add(task)
         task.add_done_callback(self._finish_failed_load_reclaim_task)
 
+    @staticmethod
+    async def _start_engine(engine) -> None:
+        """Drain startup before stopping an engine whose acquisition was cancelled."""
+        if isinstance(engine, SplashEngine):
+            # Splash stops its subprocess when readiness is cancelled; do not
+            # defer that cleanup until its startup timeout expires.
+            await engine.start()
+            return
+        task = asyncio.create_task(engine.start())
+        cancelled = False
+        try:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    cancelled = True
+        finally:
+            if cancelled:
+                # start() can own a running core while awaiting a loader thread.
+                # Keep that thread alive until startup settles, then stop the
+                # unregistered engine before _load_engine clears is_loading.
+                with suppress(Exception, asyncio.CancelledError):
+                    task.result()
+                stop_task = asyncio.create_task(engine.stop())
+                try:
+                    while not stop_task.done():
+                        with suppress(asyncio.CancelledError):
+                            await asyncio.shield(stop_task)
+                    stop_task.result()
+                except Exception:
+                    logger.warning(
+                        "Error stopping engine after cancelled startup", exc_info=True
+                    )
+                raise asyncio.CancelledError
+        task.result()
+
     async def _load_engine(
         self,
         model_id: str,
@@ -4319,7 +4525,7 @@ class EnginePool:
             if isinstance(engine, SplashEngine):
                 self._starting_external[model_id] = engine
             try:
-                await engine.start()
+                await self._start_engine(engine)
             except Exception as start_error:
                 if isinstance(engine, SplashEngine):
                     # start() already stopped Splash; its error carries the
@@ -4352,7 +4558,7 @@ class EnginePool:
                         prefill_eviction_callback=prefill_eviction_callback,
                     )
                     try:
-                        await engine.start()
+                        await self._start_engine(engine)
                     except Exception as fallback_error:
                         raise RuntimeError(
                             f"LM load failed (force_lm=True): {start_error}; "
@@ -4388,7 +4594,7 @@ class EnginePool:
                         prefill_eviction_callback=prefill_eviction_callback,
                     )
                     try:
-                        await engine.start()
+                        await self._start_engine(engine)
                     except Exception as fallback_error:
                         raise RuntimeError(
                             f"VLM load failed: {start_error}; "
@@ -4485,6 +4691,35 @@ class EnginePool:
                     drafter = None
                 if drafter is not None:
                     engine.set_dflash_drafter(drafter)
+
+            # MiniMax M3.1 bundles its DSpark draft in dspark/; Lightning MTP
+            # runs it through the same block-drafter verify path.
+            if (
+                model_settings is not None
+                and getattr(model_settings, "mtp_enabled", False)
+                and entry.config_model_type in ("minimax_m3", "minimax_m3_vl")
+                and hasattr(engine, "set_dflash_drafter")
+            ):
+                dspark_path = bundled_dspark_path(entry.model_path)
+                fixed = getattr(model_settings, "mtp_fixed_depth", None)
+                depth = fixed or getattr(model_settings, "mtp_adaptive_max_depth", None)
+                if dspark_path is not None:
+                    try:
+                        drafter = await asyncio.get_running_loop().run_in_executor(
+                            get_mlx_executor(),
+                            load_minimax_dspark_drafter,
+                            dspark_path,
+                            engine.vlm_model,
+                            depth,
+                            bool(fixed),
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            f"MiniMax DSpark drafter load raised for {model_id}: "
+                            f"{e} -- Lightning MTP stays off"
+                        )
+                    else:
+                        engine.set_dflash_drafter(drafter)
 
             # VLM MTP: load MTP drafter (gemma4_assistant or qwen3_5_mtp) and attach to engine.
             # Fail-soft -- drafter load issues never block the target engine.
@@ -4597,6 +4832,10 @@ class EnginePool:
                 f"full model: {format_size(entry.estimated_size)}, "
                 f"total: {format_size(self._current_model_memory)})"
             )
+        except asyncio.CancelledError:
+            if not load_completed:
+                self._schedule_failed_load_reclaim(model_id, pre_load_memory)
+            raise
         except Exception as exc:
             # A failed load can leave tens of GB of just-loaded weights
             # reachable only through the propagating exception's traceback
