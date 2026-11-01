@@ -1110,7 +1110,7 @@ def test_a_saved_streaming_plus_dflash_blob_still_loads(tmp_path):
     settings = ModelSettingsManager(tmp_path).get_settings("stale/model")
     assert settings.expert_streaming_enabled is True
     assert settings.dflash_enabled is False
-    assert settings.qwen35_oq_a8_min_tokens == 512
+    assert settings.a8_prefill_min_tokens == 512
 
 
 def test_dflash_draft_is_skipped_for_streaming_settings_that_bypass_validation():
