@@ -1466,7 +1466,7 @@ class TestServeCommandFunctions:
 
         fake_server.init_server.assert_called_once()
         assert events == ["bind", "init", "1" if headless else None, "run"]
-        assert captured["shutdown"] == 5
+        assert captured["shutdown"] == 90
         assert captured["socket_count"] == 1
         assert captured["graceful"] == 90
         assert captured["socket_name"][0] == host

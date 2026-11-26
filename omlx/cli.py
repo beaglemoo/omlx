@@ -23,10 +23,6 @@ import sys
 
 from ._version import __version__
 
-# Seconds uvicorn waits for in-flight requests (streams) to finish on SIGTERM
-# before cancelling them; lets a launchd stop drain instead of cutting streams.
-GRACEFUL_SHUTDOWN_TIMEOUT_S = 90
-
 
 def _positive_float(value: str) -> float:
     try:
