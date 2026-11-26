@@ -1538,6 +1538,9 @@ def _emit_first_token(gen_batch: Any) -> Optional[List[Any]]:
     align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
     if align > 0 and (len(gen_batch.tokens[0]) + 1) % align == 0:
         return None
+    # The token may still be in flight from the prompt step; evaluate it with
+    # the GIL released (native expert demand) before the implicit sync.
+    _eval_for_model(gen_batch.model, gen_batch._next_tokens)
     result = _emit_response(
         gen_batch, int(gen_batch._next_tokens.item()), gen_batch._next_logprobs[0]
     )
