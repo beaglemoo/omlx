@@ -4617,8 +4617,10 @@ def test_shared_verify_uses_native_demand_eval_before_host_read(
 
     assert output[0] == list(range(3, 15))
     assert output[1] == list(range(7, 19))
-    # Two rows at depth two produce a (rows, 2*depth+2) host result.
-    assert (2, 6) in evaluated
+    # Two rows at depth two produce a (rows, 2*depth+2) host result; the
+    # stochastic packet carries one extra column, the dense-redraw flag
+    # (``_settled_verify``, upstream v0.8.4).
+    assert (2, 7 if stochastic else 6) in evaluated
 
 
 @pytest.mark.parametrize(
