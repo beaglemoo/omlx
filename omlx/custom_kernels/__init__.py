@@ -9,6 +9,7 @@ NATIVE_KERNEL_PACKAGES = (
     "attention",
     "fast_resource_loading",
     "lowbit",
+    "oqh",
     "quant_matmul",
     "sparse_index",
 )

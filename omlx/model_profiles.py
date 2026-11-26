@@ -99,6 +99,9 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "expert_streaming_native_demand",
     "expert_streaming_decode_scratch_as_cache",
     "expert_streaming_io_coalescing_kib",
+    "lora_adapter",
+    "loopcd_enabled",
+    "loopcd_skip_thinking",
 )
 
 # Excluded — never stored in a profile or template.
@@ -117,6 +120,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         # Hardware-specific residency choice; never propagate across models.
         "qwen4_ple_ssd_offload",
         "deepseek_v41_engram_ssd_offload",
+        "hy4_engram_ssd_offload",
         # Architecture-level prefill strategy; explicit per model.
         "deepseek_v41_ced_prefill_enabled",
         # Which other Mac helps depends on this setup, not on the model.
