@@ -620,8 +620,6 @@ def _mtp_common_eligible(gen_batch: Any) -> bool:
     uids = getattr(gen_batch, "uids", None)
     if uids is None or len(uids) == 0:
         return False
-    if _has_grammar_processors(gen_batch):
-        return False
     # XTC changes the target distribution but is absent from acceptance math.
     # Resolve each active row's sampler because the generator is reused.
     return not _has_xtc_sampler(gen_batch)
@@ -774,6 +772,8 @@ def _is_mtp_batch_eligible(gen_batch: Any) -> bool:
     uids = getattr(gen_batch, "uids", None)
     if uids is None or len(uids) <= 1:
         return False
+    if _has_grammar_processors(gen_batch):
+        return False
     if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_batch_state"):
         return False
     return True
@@ -807,13 +807,13 @@ def _ineligibility_reason(gen_batch: Any) -> str:
     if len(uids) != 1:
         if not _model_supports_batch_mtp(gen_batch.model):
             return "this model supports single-request Lightning MTP only"
+        if _has_grammar_processors(gen_batch):
+            return "grammar-constrained decoding is single-request only"
         if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_batch_state"):
             return "pending prompt work may still merge into this batch"
         return ""
     if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_state"):
         return "pending prompt work may still merge into this singleton batch"
-    if _has_grammar_processors(gen_batch):
-        return "grammar-constrained decoding uses GenerationBatch._step hooks"
     return ""
 
 
@@ -1086,7 +1086,6 @@ def _proc_list(gen_batch: Any) -> Optional[List[Any]]:
 
 
 def _has_grammar_processors(gen_batch: Any) -> bool:
-    """True when MTP would bypass grammar state advanced by scheduler._step."""
     processors_by_seq = getattr(gen_batch, "logits_processors", None)
     if not processors_by_seq:
         return False
@@ -1956,8 +1955,12 @@ def _mtp_module(lang):
 
 
 def _drafts_before_commit(model) -> bool:
-    forward = getattr(type(_mtp_language_model(model)), "mtp_forward", None)
-    return bool(getattr(forward, "_omlx_head_cache_only", False))
+    lang = _mtp_language_model(model)
+    forward = getattr(type(lang), "mtp_forward", None)
+    return bool(
+        getattr(forward, "_omlx_head_cache_only", False)
+        or getattr(lang, "_omlx_mtp_head_cache_only", False)
+    )
 
 
 def _chain_tail_caches(model, mtp_cache):
@@ -5090,6 +5093,13 @@ def _run_verify_cycle_chain(
             and commit_cache is None
             and _drafts_before_commit(gen_batch.model)
         )
+        observed = (
+            state.controller is not None
+            and not copy_cycle
+            and getattr(state.controller, "observe_before_draft", False)
+        )
+        if observed:
+            state.controller.observe(k, m, 0.0, time_sample=False)
         if draft_first:
             draft_next()
         t0 = time.perf_counter()
@@ -5116,15 +5126,16 @@ def _run_verify_cycle_chain(
             keepalive = bool(getattr(state.mtp_cache, "fold_keepalive", False))
             if keepalive:
                 state.mtp_cache.fold_keepalive = False
-            state.controller.observe(
-                k,
-                m,
-                accept_ms
-                + (time.perf_counter() - finish_t0) * 1000
-                + verify_ms
-                + shared_commit_ms,
-                time_sample=not keepalive and not untimed,
-            )
+            if not observed:
+                state.controller.observe(
+                    k,
+                    m,
+                    accept_ms
+                    + (time.perf_counter() - finish_t0) * 1000
+                    + verify_ms
+                    + shared_commit_ms,
+                    time_sample=not keepalive and not untimed,
+                )
             _maybe_finish_mtp_reentry_probe(
                 gen_batch,
                 state,
