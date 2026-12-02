@@ -113,6 +113,10 @@ class GrammarConstraintProcessor:
         self._committed = 0
         self._speculative: list[tuple[int, bool]] = []
 
+    # Set by the MTP patch: evaluates token history through the model's
+    # expert-demand aware eval before the host read in sync().
+    eval_history = None
+
     def sync(self, tokens) -> None:
         """Roll the matcher back to the prefix it shares with ``tokens`` and accept
         the rest, up to the first token the grammar rejects. Committed tokens are
@@ -123,7 +127,10 @@ class GrammarConstraintProcessor:
             self._base = len(tokens)
         want: list[int] = []
         if len(tokens) - self._base > self._committed:
-            want = tokens[self._base + self._committed :].tolist()
+            pending = tokens[self._base + self._committed :]
+            if self.eval_history is not None:
+                self.eval_history(pending)
+            want = pending.tolist()
         held = [token_id for token_id, _ in self._speculative]
         shared = min(len(held), len(want))
         keep = shared

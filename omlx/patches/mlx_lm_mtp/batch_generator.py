@@ -1081,7 +1081,16 @@ def _is_greedy(gen_batch):
 
 def _proc_list(gen_batch: Any) -> Optional[List[Any]]:
     if gen_batch.logits_processors and gen_batch.logits_processors[0]:
-        return gen_batch.logits_processors[0]
+        procs = gen_batch.logits_processors[0]
+        model = gen_batch.model
+        for proc in procs:
+            # Grammar sync() reads draft tokens on the host; resolve them
+            # through _eval_for_model so native expert demand keeps the GIL free.
+            if hasattr(proc, "eval_history"):
+                proc.eval_history = lambda *arrays, _m=model: _eval_for_model(
+                    _m, *arrays
+                )
+        return procs
     return None
 
 
