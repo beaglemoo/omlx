@@ -120,6 +120,7 @@ struct ExternalEngineOption: Codable, Equatable, Sendable, Identifiable {
     let label: String
     let compatible: Bool
     let reason: String?
+    var note: String? = nil
     /// Hugging Face repo of the draft the engine lacks, when one provides it.
     var draftRepo: String? = nil
 }
@@ -151,7 +152,6 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     let expertStreamingNativeDemand: Bool?
     let expertStreamingDecodeScratchAsCache: Bool?
     let expertStreamingIoCoalescingKib: Int?
-    var qwen4GdnDecodeWideProj: Bool? = nil
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
@@ -265,7 +265,6 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var expertStreamingNativeDemand: Bool? = nil
     var expertStreamingDecodeScratchAsCache: Bool? = nil
     var expertStreamingIoCoalescingKib: Int? = nil
-    var qwen4GdnDecodeWideProj: Bool? = nil
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
