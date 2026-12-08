@@ -22,7 +22,7 @@ from fastapi.responses import RedirectResponse
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from starlette.requests import HTTPConnection
 
-from ..utils.network import is_loopback_bind_host
+from ..utils.network import is_loopback_bind, is_loopback_bind_host
 
 logger = logging.getLogger(__name__)
 
@@ -383,6 +383,15 @@ def _bearer_token(request: Request) -> Optional[str]:
     return token.strip()
 
 
+def is_local_origin(conn: HTTPConnection) -> bool:
+    """Return whether a request names a loopback host and no other site sent it."""
+    url = conn.url
+    if not is_loopback_bind_host(url.hostname):
+        return False
+    origin = conn.headers.get("origin")
+    return origin is None or origin == f"{url.scheme}://{url.netloc}"
+
+
 async def require_admin(request: Request) -> bool:
     """FastAPI dependency to require admin authentication.
 
@@ -405,19 +414,17 @@ async def require_admin(request: Request) -> bool:
         ... async def get_settings(is_admin: bool = Depends(require_admin)):
         ...     return {"settings": "..."}
     """
-    # Skip admin auth when skip_api_key_verification is enabled
     if _get_global_settings is not None:
         gs = _get_global_settings()
         if gs is not None and gs.auth.skip_api_key_verification:
             from ..server import _server_state
-            from ..utils.network import is_loopback_bind
 
             active_host = gs.server.host
             if getattr(_server_state, "global_settings", None) is gs:
                 bind_host = getattr(_server_state, "bind_host", None)
                 if isinstance(bind_host, str):
                     active_host = bind_host
-            if is_loopback_bind(active_host):
+            if is_loopback_bind(active_host) and is_local_origin(request):
                 return True
 
     if verify_session(request):
@@ -427,7 +434,6 @@ async def require_admin(request: Request) -> bool:
     if token is not None:
         gs = _get_global_settings() if _get_global_settings is not None else None
         main_key = gs.auth.api_key if gs is not None else None
-        # Main key only: sub keys are for the inference API.
         if main_key and check_api_key(request, lambda: verify_api_key(token, main_key)):
             return True
         logger.warning("Rejected admin API key (fp=%s)", fingerprint_key(token))
@@ -437,7 +443,6 @@ async def require_admin(request: Request) -> bool:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Browser requests (Accept: text/html) get redirected to login page
     accept = request.headers.get("accept", "")
     if "text/html" in accept and _web_ui_enabled:
         raise _RedirectToLogin()
